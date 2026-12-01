@@ -6,7 +6,19 @@ import {
   searchUsers, sendRequest, incomingRequests, listFriends, acceptRequest, removeFriendship, friendsFeed,
   loadRankSession, saveRankSession,
 } from './db';
-import { initRank, currentPair, choose, progress as rankProgress, roughOrder, ranking } from './rank';
+import * as classicEng from './rank';
+import * as quickEng from './rankquick';
+
+// Two interchangeable sorting engines, chosen by the saved state's `mode`.
+// Sessions saved before quick mode existed have no `mode`, so they default to
+// classic — keeping every existing ranking working untouched.
+const engineFor = (s) => (s && s.mode === 'quick' ? quickEng : classicEng);
+const engInit = (pool, mode) => (mode === 'quick' ? quickEng.initRank(pool) : classicEng.initRank(pool));
+const curPair = (s) => engineFor(s).currentPair(s);
+const engChoose = (s, c) => engineFor(s).choose(s, c);
+const engProgress = (s) => engineFor(s).progress(s);
+const engRanking = (s) => engineFor(s).ranking(s);
+const engRough = (s) => engineFor(s).roughOrder(s);
 
 const songMeta = (id) => SONGS.find((s) => s.id === id) || null;
 
@@ -263,11 +275,12 @@ export default class ListeningJournal extends React.Component {
   doRemoveFriend = async (fid) => { await removeFriendship(fid); this.loadFriends(); };
 
   // ---- song ranker ----
-  startRank = async (artistId) => {
+  startRank = async (artistId, mode = 'classic') => {
     const ar = findArtist(artistId);
     const pool = SONGS.filter((s) => s.artistId === artistId).map((s) => s.id);
-    const key = artistId + ':all';
-    this.setState({ view: 'rank', rankKey: key, rankPoolMeta: { artistId, label: ar.name }, activeArtist: artistId, rankLoading: true, rankResultView: false, rankReturn: null, accountMenu: false });
+    // classic and quick sessions are stored separately so both can be in progress
+    const key = artistId + (mode === 'quick' ? ':all-quick' : ':all');
+    this.setState({ view: 'rank', rankKey: key, rankPoolMeta: { artistId, label: ar.name, mode }, activeArtist: artistId, rankLoading: true, rankResultView: false, rankReturn: null, accountMenu: false });
     const valid = (st) => st && Array.isArray(st.pool) && st.pool.length === pool.length;
     let cloud = null, local = null;
     if (this.state.user) { try { cloud = await loadRankSession(this.state.user.id, key); } catch (e) {} }
@@ -275,7 +288,7 @@ export default class ListeningJournal extends React.Component {
     let saved = null;
     if (valid(cloud) && valid(local)) saved = (local.cmps || 0) > (cloud.cmps || 0) ? local : cloud;
     else if (valid(cloud)) saved = cloud; else if (valid(local)) saved = local;
-    const rankState = saved || initRank(pool);
+    const rankState = saved || engInit(pool, mode);
     // if the local crash-buffer is ahead of the cloud, push it up
     if (this.state.user && saved && saved === local) { try { saveRankSession(this.state.user.id, key, local); } catch (e) {} }
     this.setState({ rankState, rankLoading: false, rankResultView: !!(rankState.done) });
@@ -294,27 +307,37 @@ export default class ListeningJournal extends React.Component {
 
   rankAnswer = (choice) => {
     if (!this.state.rankState || this.state.rankState.done) return;
-    const ns = choose(this.state.rankState, choice);
+    const ns = engChoose(this.state.rankState, choice);
     this.setState({ rankState: ns, rankResultView: !!ns.done });
     this.saveRank(ns);
   };
   rankEndEarly = () => {
     const s = JSON.parse(JSON.stringify(this.state.rankState));
-    s.result = roughOrder(s); s.done = true; s.endedEarly = true;
+    s.result = engRough(s); s.done = true; s.endedEarly = true;
     this.setState({ rankState: s, rankResultView: true });
     this.saveRank(s);
   };
-  rankResume = () => this.setState({ rankResultView: false });
+  // Quick sorter: peek at the live ranking without stopping the sort.
+  rankPeek = () => this.setState({ rankResultView: true });
+  // Go back to battling: clears any "ended early"/edit freeze so the underlying
+  // sort (merge progress or ratings, both intact) continues from where it was.
+  rankResume = () => {
+    const s = JSON.parse(JSON.stringify(this.state.rankState));
+    s.done = false; s.result = null; s.endedEarly = false;
+    this.setState({ rankState: s, rankResultView: false });
+    this.saveRank(s);
+  };
   rankRestart = () => {
     try { if (!window.confirm('Start this ranking over? Your current order will be cleared.')) return; } catch (e) {}
-    const pool = SONGS.filter((s) => s.artistId === this.state.rankPoolMeta.artistId).map((s) => s.id);
-    const ns = initRank(pool);
+    const meta = this.state.rankPoolMeta || {};
+    const pool = SONGS.filter((s) => s.artistId === meta.artistId).map((s) => s.id);
+    const ns = engInit(pool, meta.mode);
     this.setState({ rankState: ns, rankResultView: false });
     this.saveRank(ns);
   };
   rankMove = (from, to) => {
     const s = JSON.parse(JSON.stringify(this.state.rankState));
-    const r = (s.result || ranking(s)).slice();
+    const r = (s.result || engRanking(s)).slice();
     if (to < 0 || to >= r.length || from < 0 || from >= r.length) return;
     const [x] = r.splice(from, 1); r.splice(to, 0, x);
     s.result = r; s.done = true;
@@ -585,9 +608,16 @@ export default class ListeningJournal extends React.Component {
               <div style={css('font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:' + vals.ar.accent + ';')}>The Eras Of</div>
               <h1 style={css("margin:6px 0 0; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:40px; color:#3a2530;")}>{vals.ar.name}</h1>
             </div>
-            <button onClick={() => this.startRank(this.state.activeArtist)} style={css('display:flex; align-items:center; justify-content:center; gap:10px; width:100%; font-family:Quicksand,sans-serif; font-size:14px; font-weight:700; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid ' + vals.ar.accent + '; background:' + vals.ar.accent + '14; color:' + vals.ar.accent + '; margin-bottom:22px;')}>
-              <span style={css('font-size:17px;')}>⚔</span> Rank all {SONGS.filter((s) => s.artistId === this.state.activeArtist).length} songs, head to head
-            </button>
+            <div style={css('display:flex; gap:12px; flex-wrap:wrap; margin-bottom:22px;')}>
+              <button onClick={() => this.startRank(this.state.activeArtist, 'quick')} style={css('flex:1; min-width:240px; display:flex; flex-direction:column; align-items:flex-start; gap:3px; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid ' + vals.ar.accent + '; background:' + vals.ar.accent + '; color:#fff; text-align:left;')}>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:14px; font-weight:700;')}>⚡ Quick sort</span>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; opacity:0.9;')}>A strong ranking in a few hundred battles — stop whenever you like</span>
+              </button>
+              <button onClick={() => this.startRank(this.state.activeArtist, 'classic')} style={css('flex:1; min-width:240px; display:flex; flex-direction:column; align-items:flex-start; gap:3px; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid ' + vals.ar.accent + '; background:' + vals.ar.accent + '14; color:' + vals.ar.accent + '; text-align:left;')}>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:14px; font-weight:700;')}>⚔ Classic sort</span>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; opacity:0.85;')}>Rank all {SONGS.filter((s) => s.artistId === this.state.activeArtist).length} songs head to head — most precise</span>
+              </button>
+            </div>
             <div style={css('display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:18px;')}>
               {vals.albumCards.map((a, idx) => (
                 <div key={idx} onClick={a.open} style={css(a.cardStyle)}>
@@ -883,13 +913,15 @@ export default class ListeningJournal extends React.Component {
           const ar = findArtist(meta.artistId) || {};
           const accent = ar.accent || '#a23a63';
           const showResult = rs.done || S.rankResultView;
+          const quick = rs.mode === 'quick';
           const back = (
             <button onClick={() => this.openArtist(meta.artistId)} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>← {meta.label}</button>
           );
           if (!showResult) {
-            const pair = currentPair(rs);
+            const pair = curPair(rs);
             if (!pair) return (<div style={css('max-width:760px; margin:0 auto; padding:26px 32px;')}>{back}<div style={css('color:#9a6a7c;')}>Loading…</div></div>);
-            const pct = rankProgress(rs);
+            const pct = engProgress(rs);
+            const peekable = quick && quickEng.canPeek(rs);
             const card = (id, choice) => {
               const m = songMeta(id) || { title: id, album: '', accent };
               return (
@@ -903,8 +935,8 @@ export default class ListeningJournal extends React.Component {
             return (
               <div style={css('max-width:760px; margin:0 auto; padding:26px 32px 70px;')}>
                 {back}
-                <div style={css('text-align:center; margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Ranking {meta.label}</div>
-                <div style={css('text-align:center; font-size:13px; color:#9a6a7c; margin-bottom:10px;')}>Battle #{rs.cmps + 1} · {pct}% sorted</div>
+                <div style={css('text-align:center; margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>{quick ? 'Quick sort · ' + meta.label : 'Ranking ' + meta.label}</div>
+                <div style={css('text-align:center; font-size:13px; color:#9a6a7c; margin-bottom:10px;')}>{quick ? 'Battle #' + (rs.cmps + 1) + ' · your list is ' + quickEng.strength(rs) : 'Battle #' + (rs.cmps + 1) + ' · ' + pct + '% sorted'}</div>
                 <div style={css('height:8px; border-radius:8px; background:#f0d7e1; overflow:hidden; margin-bottom:26px;')}><div style={css('height:100%; width:' + pct + '%; background:' + accent + ';')}></div></div>
                 <div style={css("text-align:center; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:22px; color:#6b2440; margin-bottom:20px;")}>Which do you like more?</div>
                 <div style={css('display:flex; gap:16px; align-items:stretch; flex-wrap:wrap; margin-bottom:22px;')}>
@@ -915,22 +947,26 @@ export default class ListeningJournal extends React.Component {
                 <div style={css('display:flex; gap:10px; justify-content:center; flex-wrap:wrap;')}>
                   <button onClick={() => this.rankAnswer('tie')} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:#fffdfb; color:#a23a63;')}>I like both</button>
                   <button onClick={() => this.rankAnswer('tie')} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:#fffdfb; color:#a23a63;')}>No opinion</button>
-                  <button onClick={this.rankEndEarly} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>End early</button>
+                  {quick
+                    ? (peekable ? <button onClick={this.rankPeek} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid ' + accent + '; background:' + accent + '14; color:' + accent + ';')}>See my ranking →</button> : null)
+                    : <button onClick={this.rankEndEarly} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>End early</button>}
                 </div>
                 <div style={css('text-align:center; margin-top:22px; font-size:12px; color:#b58ea0;')}>✓ Saved automatically — close anytime and pick up right here. Tip: use ← / → keys.</div>
               </div>
             );
           }
           // ----- result / edit view -----
-          const order = ranking(rs);
+          const order = engRanking(rs);
           return (
             <div style={css('max-width:720px; margin:0 auto; padding:26px 32px 70px;')}>
               {back}
               <div style={css('margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Your ranking</div>
               <h1 style={css("margin:0 0 14px; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:36px; color:#6b2440;")}>{meta.label}, ranked</h1>
-              {rs.endedEarly
-                ? <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:12px; padding:12px 16px; margin-bottom:18px; font-size:13px; color:#9a6a7c;')}>Ended early, so this is a rough draft — drag songs or use the arrows to fix it, or <span onClick={this.rankResume} style={css('color:#a23a63; font-weight:700; cursor:pointer;')}>resume sorting</span>. Saved automatically.</div>
-                : <div style={css('font-size:13px; color:#9a6a7c; margin-bottom:18px;')}>Drag a song, or use the arrows, to fine-tune any placement. Saved automatically.</div>}
+              {quick && !rs.done
+                ? <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:12px; padding:12px 16px; margin-bottom:18px; font-size:13px; color:#9a6a7c;')}>Your ranking so far — it's <strong>{quickEng.strength(rs)}</strong> and keeps sharpening the more you sort. Fine-tune by hand below, or <span onClick={this.rankResume} style={css('color:#a23a63; font-weight:700; cursor:pointer;')}>keep sorting</span>. Saved automatically.</div>
+                : rs.endedEarly
+                  ? <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:12px; padding:12px 16px; margin-bottom:18px; font-size:13px; color:#9a6a7c;')}>Ended early, so this is a rough draft — drag songs or use the arrows to fix it, or <span onClick={this.rankResume} style={css('color:#a23a63; font-weight:700; cursor:pointer;')}>resume sorting</span>. Saved automatically.</div>
+                  : <div style={css('font-size:13px; color:#9a6a7c; margin-bottom:18px;')}>Drag a song, or use the arrows, to fine-tune any placement. Saved automatically.</div>}
               <div style={css('background:#fffdfb; border:1.5px solid #f0d7e1; border-radius:16px; overflow:hidden;')}>
                 {order.map((id, i) => {
                   const m = songMeta(id) || { title: id, album: '', accent };
@@ -955,7 +991,8 @@ export default class ListeningJournal extends React.Component {
                   );
                 })}
               </div>
-              <div style={css('text-align:center; margin-top:20px;')}>
+              <div style={css('text-align:center; margin-top:20px; display:flex; gap:10px; justify-content:center; flex-wrap:wrap;')}>
+                {quick && <button onClick={this.rankResume} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:8px 16px; border-radius:20px; border:1.5px solid ' + accent + '; background:' + accent + '14; color:' + accent + ';')}>Keep sorting</button>}
                 <button onClick={this.rankRestart} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:8px 16px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>Start this ranking over</button>
               </div>
             </div>
