@@ -10,6 +10,7 @@ import {
 import * as classicEng from './rank';
 import * as quickEng from './rankquick';
 import { TS_VARIANTS, variantsByAlbum } from './variants';
+import { coverUrl } from './vinylCovers';
 
 // Two interchangeable sorting engines, chosen by the saved state's `mode`.
 // Sessions saved before quick mode existed have no `mode`, so they default to
@@ -1001,19 +1002,22 @@ export default class ListeningJournal extends React.Component {
 
           const disc = (v, size) => {
             const c = (v.colors && v.colors.length) ? v.colors : ['#c9ccd2'];
-            const img = v.img || (items[v.id] && items[v.id].photo);
-            if (img) return (<div style={css('width:' + size + 'px; height:' + size + 'px; border-radius:10px; background-image:url(' + img + '); background-size:cover; background-position:center; box-shadow:0 2px 5px rgba(60,20,40,0.15);')}></div>);
+            const img = v.img || coverUrl(v.id) || (items[v.id] && items[v.id].photo);
+            const tile = 'width:' + size + 'px; height:' + size + 'px; border-radius:12px; overflow:hidden; box-shadow:0 2px 6px rgba(60,20,40,0.12); display:flex; align-items:center; justify-content:center; ';
+            if (img) return (<div style={css(tile + 'background-image:url(' + img + '); background-size:cover; background-position:center;')}></div>);
             const isCD = v.format === 'cd';
             const c2 = c.length > 1 ? c[1] : c[0];
             const fill = isCD
               ? 'conic-gradient(from 20deg, #dfe1e5, ' + c[0] + '88, #eef0f3, ' + c2 + '88, #dfe1e5)'
               : (c.length > 1 ? 'conic-gradient(from 200deg, ' + c[0] + ', ' + c[1] + ', ' + c[0] + ')' : 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.35), ' + c[0] + ' 62%)');
             return (
-              <div style={css('position:relative; width:' + size + 'px; height:' + size + 'px; border-radius:50%; background:' + fill + '; box-shadow:inset 0 0 0 2px rgba(0,0,0,0.16), 0 2px 5px rgba(60,20,40,0.15);')}>
-                <div style={css('position:absolute; inset:16%; border-radius:50%; border:1px solid rgba(0,0,0,0.11);')}></div>
-                <div style={css('position:absolute; inset:27%; border-radius:50%; border:1px solid rgba(0,0,0,0.09);')}></div>
-                <div style={css('position:absolute; inset:' + (isCD ? '31%' : '37%') + '; border-radius:50%; background:' + (isCD ? 'radial-gradient(circle,#eceef1,#cfd3d9)' : '#f3ece4') + '; display:flex; align-items:center; justify-content:center;')}>
-                  <div style={css('width:' + (isCD ? '36%' : '15%') + '; height:' + (isCD ? '36%' : '15%') + '; border-radius:50%; background:' + (isCD ? '#f6f2ec' : '#e9ded2') + '; box-shadow:inset 0 0 0 1px rgba(0,0,0,0.14);')}></div>
+              <div style={css(tile + 'background:#faf6f1;')}>
+                <div style={css('position:relative; width:92%; height:92%; border-radius:50%; background:' + fill + '; box-shadow:inset 0 0 0 2px rgba(0,0,0,0.16), 0 1px 3px rgba(60,20,40,0.12);')}>
+                  <div style={css('position:absolute; inset:16%; border-radius:50%; border:1px solid rgba(0,0,0,0.11);')}></div>
+                  <div style={css('position:absolute; inset:27%; border-radius:50%; border:1px solid rgba(0,0,0,0.09);')}></div>
+                  <div style={css('position:absolute; inset:' + (isCD ? '31%' : '37%') + '; border-radius:50%; background:' + (isCD ? 'radial-gradient(circle,#eceef1,#cfd3d9)' : '#f3ece4') + '; display:flex; align-items:center; justify-content:center;')}>
+                    <div style={css('width:' + (isCD ? '36%' : '15%') + '; height:' + (isCD ? '36%' : '15%') + '; border-radius:50%; background:' + (isCD ? '#f6f2ec' : '#e9ded2') + '; box-shadow:inset 0 0 0 1px rgba(0,0,0,0.14);')}></div>
+                  </div>
                 </div>
               </div>
             );
