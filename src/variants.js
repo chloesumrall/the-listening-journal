@@ -15,7 +15,6 @@ export const TS_VARIANTS = [
   // ---------- Taylor Swift (debut) ----------
   { id: 'debut-v-black', album: 'debut', format: 'vinyl', name: 'Standard Black', colors: ['#1c1c1c'] },
   { id: 'debut-v-rsd', album: 'debut', format: 'vinyl', name: 'Crystal Clear & Turquoise', colors: ['#e2efed', '#36b0a4'], note: 'RSD exclusive' },
-  { id: 'debut-v-blue', album: 'debut', format: 'vinyl', name: 'Blue Marbled', colors: ['#5b9bd0'] },
   { id: 'debut-v-s-timmcgraw', album: 'debut', format: 'vinyl', name: '“Tim McGraw” 7″ — Black', colors: ['#1c1c1c'], note: '2019 7″ single' },
   { id: 'debut-v-s-teardrops', album: 'debut', format: 'vinyl', name: '“Teardrops on My Guitar” 7″ — Sea Glass', colors: ['#7fc8c0'], note: '2019 7″ single' },
   { id: 'debut-v-s-oursong', album: 'debut', format: 'vinyl', name: '“Our Song” 7″ — Lavender', colors: ['#c9b6e4'], note: '2019 7″ single' },
