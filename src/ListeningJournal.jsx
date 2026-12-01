@@ -5,9 +5,11 @@ import {
   getProfile, createProfile, loadEntries, saveEntryRow, importLocal,
   searchUsers, sendRequest, incomingRequests, listFriends, acceptRequest, removeFriendship, friendsFeed,
   loadRankSession, saveRankSession,
+  loadCollection, saveCollection,
 } from './db';
 import * as classicEng from './rank';
 import * as quickEng from './rankquick';
+import { TS_VARIANTS, variantsByAlbum } from './variants';
 
 // Two interchangeable sorting engines, chosen by the saved state's `mode`.
 // Sessions saved before quick mode existed have no `mode`, so they default to
@@ -77,9 +79,12 @@ export default class ListeningJournal extends React.Component {
     fEmail: '', fPassword: '', fHandle: '', fDisplay: '', authMsg: '', authBusy: false,
     friendQuery: '', friendResults: [], requested: {}, incoming: [], friends: [], feed: [], friendsLoading: false,
     rankKey: null, rankState: null, rankPoolMeta: null, rankLoading: false, rankResultView: false, rankReturn: null, rankDrag: null,
+    collectionArtist: null, collection: { items: {}, custom: [] }, collectionLoading: false,
+    collectionFilter: 'all', collectionFormat: 'all', collectionAdd: null,
   };
   saveTimers = {};
   rankSaveTimer = null;
+  collectionSaveTimer = null;
 
   componentDidMount() {
     try {
@@ -350,6 +355,56 @@ export default class ListeningJournal extends React.Component {
     this.setState({ view: 'song', activeSong: songId, activeArtist: p.artistId, activeAlbum: p.albumId, rankReturn: this.state.rankKey });
   };
 
+  // ---------- collection tracker (vinyl / CD) ----------
+  startCollection = async (artistId) => {
+    this.setState({ view: 'collection', collectionArtist: artistId, activeArtist: artistId, collectionLoading: true, collectionFilter: 'all', collectionFormat: 'all', collectionAdd: null, accountMenu: false });
+    const key = 'lj-collection-' + artistId;
+    const norm = (c) => ({ items: (c && c.items) || {}, custom: (c && c.custom) || [] });
+    let cloud = null, local = null;
+    if (this.state.user) { try { cloud = await loadCollection(this.state.user.id, artistId); } catch (e) {} }
+    try { const raw = localStorage.getItem(key); if (raw) local = JSON.parse(raw); } catch (e) {}
+    const cN = cloud ? norm(cloud) : null, lN = local ? norm(local) : null;
+    let data;
+    if (cN && lN) data = (Object.keys(lN.items).length > Object.keys(cN.items).length) ? lN : cN;
+    else data = cN || lN || { items: {}, custom: [] };
+    this.setState({ collection: data, collectionLoading: false });
+    if (this.state.user && lN && !cN) { try { saveCollection(this.state.user.id, artistId, data); } catch (e) {} }
+  };
+  saveCollectionState = (data) => {
+    try { localStorage.setItem('lj-collection-' + this.state.collectionArtist, JSON.stringify(data)); } catch (e) {}
+    if (this.state.user) {
+      const uid = this.state.user.id, aid = this.state.collectionArtist;
+      clearTimeout(this.collectionSaveTimer);
+      this.collectionSaveTimer = setTimeout(() => saveCollection(uid, aid, data), 800);
+    }
+  };
+  setCollStatus = (variantId, status) => {
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    const cur = data.items[variantId];
+    if (cur && cur.status === status) delete data.items[variantId]; // tapping the active state clears it
+    else data.items[variantId] = { status, signed: cur ? !!cur.signed : false };
+    this.setState({ collection: data }); this.saveCollectionState(data);
+  };
+  toggleSigned = (variantId) => {
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    const cur = data.items[variantId]; if (!cur) return;
+    cur.signed = !cur.signed;
+    this.setState({ collection: data }); this.saveCollectionState(data);
+  };
+  addCustomVariant = (v) => {
+    if (!v || !v.name || !v.album) return;
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    const id = 'custom-' + Date.now().toString(36);
+    data.custom.push({ id, album: v.album, format: v.format || 'vinyl', name: v.name, colors: [v.color || '#c9ccd2'], note: 'Added by you', custom: true });
+    data.items[id] = { status: 'owned', signed: !!v.signed };
+    this.setState({ collection: data, collectionAdd: null }); this.saveCollectionState(data);
+  };
+  removeCustomVariant = (id) => {
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    data.custom = data.custom.filter((c) => c.id !== id); delete data.items[id];
+    this.setState({ collection: data }); this.saveCollectionState(data);
+  };
+
   hexOf(name) { const p = PALETTE.find((x) => x.name === name); return p ? p.hex : '#ccc'; }
   starStr(n) { return '★'.repeat(n) + '☆'.repeat(5 - n); }
 
@@ -618,6 +673,15 @@ export default class ListeningJournal extends React.Component {
                 <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; opacity:0.85;')}>Rank all {SONGS.filter((s) => s.artistId === this.state.activeArtist).length} songs head to head — most precise</span>
               </button>
             </div>
+            {this.state.activeArtist === 'taylor' && (
+              <button onClick={() => this.startCollection(this.state.activeArtist)} style={css('display:flex; align-items:center; gap:12px; width:100%; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid #e6c2d2; background:#fffdfb; text-align:left; margin-bottom:22px;')}>
+                <span style={css('font-size:20px;')}>💿</span>
+                <span style={css('display:flex; flex-direction:column; gap:2px;')}>
+                  <span style={css('font-family:Quicksand,sans-serif; font-size:14px; font-weight:700; color:#a23a63;')}>Collection — track your vinyl &amp; CDs</span>
+                  <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; color:#9a6a7c;')}>Mark every variant you own or want, across all the eras</span>
+                </span>
+              </button>
+            )}
             <div style={css('display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:18px;')}>
               {vals.albumCards.map((a, idx) => (
                 <div key={idx} onClick={a.open} style={css(a.cardStyle)}>
@@ -905,6 +969,154 @@ export default class ListeningJournal extends React.Component {
             </div>
           </div>
         )}
+
+        {this.state.view === 'collection' && (() => {
+          const S = this.state;
+          const artist = findArtist(S.collectionArtist) || { name: 'Collection', albums: [] };
+          const accent = artist.accent || '#a23a63';
+          const albumIds = artist.albums.map((a) => a.id);
+          const albumName = {}; const albumAccent = {};
+          artist.albums.forEach((a) => { albumName[a.id] = a.name; albumAccent[a.id] = a.accent; });
+          const all = TS_VARIANTS.concat(S.collection.custom || []);
+          const items = S.collection.items || {};
+          const statusOf = (id) => (items[id] ? items[id].status : null);
+          const fmtOk = (v) => S.collectionFormat === 'all' || v.format === S.collectionFormat;
+          const filterOk = (v) => {
+            const st = statusOf(v.id);
+            if (S.collectionFilter === 'owned') return st === 'owned';
+            if (S.collectionFilter === 'wishlist') return st === 'wishlist';
+            if (S.collectionFilter === 'missing') return !st;
+            return true;
+          };
+          const scoped = all.filter(fmtOk);
+          const visible = scoped.filter(filterOk);
+          const ownedCount = scoped.filter((v) => statusOf(v.id) === 'owned').length;
+          const wishCount = scoped.filter((v) => statusOf(v.id) === 'wishlist').length;
+          const totalCount = scoped.length;
+          const pctOwned = totalCount ? Math.round((ownedCount / totalCount) * 100) : 0;
+          const order = {}; albumIds.forEach((id, i) => { order[id] = i; });
+          const groups = {}; visible.forEach((v) => { (groups[v.album] = groups[v.album] || []).push(v); });
+          const groupList = Object.keys(groups).sort((a, b) => (order[a] ?? 99) - (order[b] ?? 99));
+          const albCounts = (aid) => { const inAlb = scoped.filter((v) => v.album === aid); return { owned: inAlb.filter((v) => statusOf(v.id) === 'owned').length, total: inAlb.length }; };
+
+          const disc = (v, size) => {
+            const c = (v.colors && v.colors.length) ? v.colors : ['#c9ccd2'];
+            const img = v.img || (items[v.id] && items[v.id].photo);
+            if (img) return (<div style={css('width:' + size + 'px; height:' + size + 'px; border-radius:10px; background-image:url(' + img + '); background-size:cover; background-position:center; box-shadow:0 2px 5px rgba(60,20,40,0.15);')}></div>);
+            const isCD = v.format === 'cd';
+            const c2 = c.length > 1 ? c[1] : c[0];
+            const fill = isCD
+              ? 'conic-gradient(from 20deg, #dfe1e5, ' + c[0] + '88, #eef0f3, ' + c2 + '88, #dfe1e5)'
+              : (c.length > 1 ? 'conic-gradient(from 200deg, ' + c[0] + ', ' + c[1] + ', ' + c[0] + ')' : 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.35), ' + c[0] + ' 62%)');
+            return (
+              <div style={css('position:relative; width:' + size + 'px; height:' + size + 'px; border-radius:50%; background:' + fill + '; box-shadow:inset 0 0 0 2px rgba(0,0,0,0.16), 0 2px 5px rgba(60,20,40,0.15);')}>
+                <div style={css('position:absolute; inset:16%; border-radius:50%; border:1px solid rgba(0,0,0,0.11);')}></div>
+                <div style={css('position:absolute; inset:27%; border-radius:50%; border:1px solid rgba(0,0,0,0.09);')}></div>
+                <div style={css('position:absolute; inset:' + (isCD ? '31%' : '37%') + '; border-radius:50%; background:' + (isCD ? 'radial-gradient(circle,#eceef1,#cfd3d9)' : '#f3ece4') + '; display:flex; align-items:center; justify-content:center;')}>
+                  <div style={css('width:' + (isCD ? '36%' : '15%') + '; height:' + (isCD ? '36%' : '15%') + '; border-radius:50%; background:' + (isCD ? '#f6f2ec' : '#e9ded2') + '; box-shadow:inset 0 0 0 1px rgba(0,0,0,0.14);')}></div>
+                </div>
+              </div>
+            );
+          };
+
+          const tab = (key, label) => (
+            <button key={key} onClick={() => this.setState({ collectionFilter: key })} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:7px 14px; border-radius:18px; border:1.5px solid ' + (S.collectionFilter === key ? accent : '#e6c2d2') + '; background:' + (S.collectionFilter === key ? accent : 'transparent') + '; color:' + (S.collectionFilter === key ? '#fff' : '#a23a63') + ';')}>{label}</button>
+          );
+          const fmtBtn = (key, label) => (
+            <button key={key} onClick={() => this.setState({ collectionFormat: key })} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:6px 12px; border-radius:16px; border:1px solid ' + (S.collectionFormat === key ? accent : '#e6c2d2') + '; background:' + (S.collectionFormat === key ? accent + '18' : 'transparent') + '; color:' + (S.collectionFormat === key ? accent : '#b58ea0') + ';')}>{label}</button>
+          );
+          const smallBtn = 'font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:7px 0; border-radius:16px; flex:1;';
+
+          const card = (v) => {
+            const rec = items[v.id]; const st = rec ? rec.status : null;
+            const owned = st === 'owned', wish = st === 'wishlist';
+            return (
+              <div key={v.id} style={css('background:#fffdfb; border:1.5px solid ' + (owned ? accent + '66' : '#f0e2ea') + '; border-radius:16px; padding:16px 14px; display:flex; flex-direction:column; align-items:center; gap:9px; text-align:center;')}>
+                {disc(v, 92)}
+                <div style={css('font-weight:700; color:#3a2530; font-size:13.5px; line-height:1.22; min-height:33px;')}>{v.name}</div>
+                <div style={css('display:flex; gap:5px; flex-wrap:wrap; justify-content:center;')}>
+                  <span style={css('font-size:9.5px; font-weight:700; letter-spacing:0.5px; text-transform:uppercase; color:#b58ea0; border:1px solid #efd9e3; border-radius:9px; padding:2px 7px;')}>{v.format === 'cd' ? 'CD' : 'Vinyl'}</span>
+                  {v.note && <span style={css('font-size:9.5px; font-weight:700; color:#a23a63; background:#faf1f5; border-radius:9px; padding:2px 7px;')}>{v.note}</span>}
+                  {owned && rec.signed && <span style={css('font-size:9.5px; font-weight:700; color:#8a6d1f; background:#f6edcf; border-radius:9px; padding:2px 7px;')}>✒ Signed</span>}
+                </div>
+                <div style={css('display:flex; gap:7px; width:100%; margin-top:2px;')}>
+                  <button onClick={() => this.setCollStatus(v.id, 'owned')} style={css(smallBtn + 'border:1.5px solid ' + accent + '; background:' + (owned ? accent : 'transparent') + '; color:' + (owned ? '#fff' : accent) + ';')}>{owned ? '✓ Collected' : 'Collect'}</button>
+                  <button onClick={() => this.setCollStatus(v.id, 'wishlist')} style={css(smallBtn + 'border:1.5px solid ' + (wish ? '#d94f8a' : '#e6c2d2') + '; background:' + (wish ? '#d94f8a' : 'transparent') + '; color:' + (wish ? '#fff' : '#b58ea0') + ';')}>{wish ? '♥ Wishlist' : '♡ Want'}</button>
+                </div>
+                {owned && <button onClick={() => this.toggleSigned(v.id)} style={css('font-family:Quicksand,sans-serif; font-size:11px; font-weight:700; cursor:pointer; background:none; border:none; color:' + (rec.signed ? '#8a6d1f' : '#b58ea0') + '; padding:0;')}>{rec.signed ? '✒ Signed copy — tap to unmark' : 'Mark as signed'}</button>}
+                {v.custom && <button onClick={() => this.removeCustomVariant(v.id)} style={css('font-family:Quicksand,sans-serif; font-size:10.5px; font-weight:700; cursor:pointer; background:none; border:none; color:#c58; padding:0;')}>Remove</button>}
+              </div>
+            );
+          };
+
+          const draft = S.collectionAdd;
+          return (
+            <div style={css('max-width:1040px; margin:0 auto; padding:26px 32px 70px;')}>
+              <button onClick={() => this.openArtist(S.collectionArtist)} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:14px;")}>← {artist.name}</button>
+              <div style={css('margin-bottom:4px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Collection</div>
+              <h1 style={css("margin:0 0 14px; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:34px; color:#6b2440;")}>{artist.name} — vinyl &amp; CDs</h1>
+
+              <div style={css('background:#fffdfb; border:1.5px solid #f0e2ea; border-radius:16px; padding:16px 18px; margin-bottom:18px;')}>
+                <div style={css('display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:10px;')}>
+                  <span style={css("font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:24px; color:" + accent + ";")}>{ownedCount}</span>
+                  <span style={css('font-size:14px; color:#6b4a57;')}>of {totalCount} {S.collectionFormat === 'all' ? 'releases' : (S.collectionFormat === 'cd' ? 'CDs' : 'vinyls')} collected</span>
+                  <span style={css('margin-left:auto; font-size:13px; color:#9a6a7c;')}>♥ {wishCount} on your wishlist</span>
+                </div>
+                <div style={css('height:8px; border-radius:8px; background:#f0d7e1; overflow:hidden;')}><div style={css('height:100%; width:' + pctOwned + '%; background:' + accent + ';')}></div></div>
+              </div>
+
+              <div style={css('display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;')}>
+                {[['all', 'All'], ['owned', 'Collected'], ['wishlist', 'Wishlist'], ['missing', 'Not collected']].map(([k, l]) => tab(k, l))}
+                <span style={css('margin-left:auto; display:flex; gap:6px;')}>{[['all', 'All'], ['vinyl', 'Vinyl'], ['cd', 'CDs']].map(([k, l]) => fmtBtn(k, l))}</span>
+              </div>
+              <div style={css('margin-bottom:20px;')}>
+                <button onClick={() => this.setState({ collectionAdd: draft ? null : { album: albumIds[0], format: 'vinyl', name: '', color: '#b79ad8', signed: false } })} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:6px 12px; border-radius:16px; border:1px dashed #d9b9c8; background:transparent; color:#a23a63;')}>{draft ? '× Close' : '+ Add a variant'}</button>
+              </div>
+
+              {draft && (
+                <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:14px; padding:16px; margin-bottom:22px; display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end;')}>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c;')}>Album
+                    <select value={draft.album} onChange={(e) => this.setState({ collectionAdd: { ...draft, album: e.target.value } })} style={css('font-family:Quicksand,sans-serif; font-size:13px; padding:7px 9px; border-radius:9px; border:1px solid #e6c2d2; background:#fff;')}>
+                      {albumIds.map((id) => <option key={id} value={id}>{albumName[id]}</option>)}
+                    </select>
+                  </label>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c;')}>Format
+                    <select value={draft.format} onChange={(e) => this.setState({ collectionAdd: { ...draft, format: e.target.value } })} style={css('font-family:Quicksand,sans-serif; font-size:13px; padding:7px 9px; border-radius:9px; border:1px solid #e6c2d2; background:#fff;')}>
+                      <option value="vinyl">Vinyl</option><option value="cd">CD</option>
+                    </select>
+                  </label>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c; flex:1; min-width:180px;')}>Name / color
+                    <input value={draft.name} placeholder="e.g. Lavender Marbled (signed)" onChange={(e) => this.setState({ collectionAdd: { ...draft, name: e.target.value } })} style={css('font-family:Quicksand,sans-serif; font-size:13px; padding:7px 9px; border-radius:9px; border:1px solid #e6c2d2; background:#fff;')} />
+                  </label>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c;')}>Color
+                    <input type="color" value={draft.color} onChange={(e) => this.setState({ collectionAdd: { ...draft, color: e.target.value } })} style={css('width:44px; height:34px; border-radius:8px; border:1px solid #e6c2d2; background:#fff; cursor:pointer;')} />
+                  </label>
+                  <button onClick={() => this.addCustomVariant(draft)} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:10px; border:none; background:' + accent + '; color:#fff;')}>Add to collection</button>
+                </div>
+              )}
+
+              {visible.length === 0
+                ? <div style={css('text-align:center; color:#9a6a7c; padding:40px 0; font-size:14px;')}>Nothing here with these filters yet.</div>
+                : groupList.map((aid) => {
+                  const ac = albCounts(aid);
+                  return (
+                    <div key={aid} style={css('margin-bottom:26px;')}>
+                      <div style={css('display:flex; align-items:center; gap:10px; margin-bottom:12px;')}>
+                        <span style={css('width:14px; height:14px; border-radius:50%; background:' + (albumAccent[aid] || accent) + '; flex:none;')}></span>
+                        <span style={css("font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:21px; color:#3a2530;")}>{albumName[aid] || aid}</span>
+                        <span style={css('font-size:12px; font-weight:700; color:#b58ea0;')}>{ac.owned} of {ac.total}</span>
+                      </div>
+                      <div style={css('display:grid; grid-template-columns:repeat(auto-fill,minmax(168px,1fr)); gap:14px;')}>
+                        {groups[aid].map((v) => card(v))}
+                      </div>
+                    </div>
+                  );
+                })}
+
+              <div style={css('text-align:center; margin-top:18px; font-size:12px; color:#b58ea0;')}>✓ Saved automatically. Signed/unsigned is tracked per copy — mark it right on any you’ve collected.</div>
+            </div>
+          );
+        })()}
 
         {this.state.view === 'rank' && this.state.rankState && (() => {
           const S = this.state;

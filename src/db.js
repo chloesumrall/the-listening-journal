@@ -146,3 +146,19 @@ export async function saveRankSession(userId, poolKey, state) {
     );
   } catch (e) {}
 }
+
+// ---- collection tracker (vinyl / CD) ----
+export async function loadCollection(userId, artistId) {
+  if (!hasBackend) return null;
+  const { data } = await supabase.from('collections').select('data').eq('user_id', userId).eq('artist_id', artistId).maybeSingle();
+  return data ? data.data : null;
+}
+export async function saveCollection(userId, artistId, data) {
+  if (!hasBackend) return;
+  try {
+    await supabase.from('collections').upsert(
+      { user_id: userId, artist_id: artistId, data, updated_at: new Date().toISOString() },
+      { onConflict: 'user_id,artist_id' },
+    );
+  } catch (e) {}
+}
