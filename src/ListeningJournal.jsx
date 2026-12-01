@@ -4,7 +4,9 @@ import {
   hasBackend, getSessionUser, onAuth, signUpEmail, signInEmail, signOutUser,
   getProfile, createProfile, loadEntries, saveEntryRow, importLocal,
   searchUsers, sendRequest, incomingRequests, listFriends, acceptRequest, removeFriendship, friendsFeed,
+  loadRankSession, saveRankSession,
 } from './db';
+import { initRank, currentPair, choose, progress as rankProgress, roughOrder, ranking } from './rank';
 
 const songMeta = (id) => SONGS.find((s) => s.id === id) || null;
 
@@ -62,8 +64,10 @@ export default class ListeningJournal extends React.Component {
     authView: null, authMode: 'login', accountMenu: false,
     fEmail: '', fPassword: '', fHandle: '', fDisplay: '', authMsg: '', authBusy: false,
     friendQuery: '', friendResults: [], requested: {}, incoming: [], friends: [], feed: [], friendsLoading: false,
+    rankKey: null, rankState: null, rankPoolMeta: null, rankLoading: false, rankResultView: false, rankReturn: null, rankDrag: null,
   };
   saveTimers = {};
+  rankSaveTimer = null;
 
   componentDidMount() {
     try {
@@ -85,8 +89,19 @@ export default class ListeningJournal extends React.Component {
       getSessionUser().then((u) => this.handleUser(u)).catch(() => this.setState({ authReady: true }));
       this.unsub = onAuth((u) => this.handleUser(u));
     }
+    window.addEventListener('keydown', this.onRankKey);
   }
-  componentWillUnmount() { if (this.unsub) this.unsub(); }
+  componentWillUnmount() { if (this.unsub) this.unsub(); window.removeEventListener('keydown', this.onRankKey); }
+
+  // Keyboard shortcuts during a battle: ← / → to pick, B both, N no opinion.
+  onRankKey = (ev) => {
+    const S = this.state;
+    if (S.view !== 'rank' || !S.rankState || S.rankState.done || S.rankResultView) return;
+    if (ev.key === 'ArrowLeft') { ev.preventDefault(); this.rankAnswer('a'); }
+    else if (ev.key === 'ArrowRight') { ev.preventDefault(); this.rankAnswer('b'); }
+    else if (ev.key === 'b' || ev.key === 'B') { this.rankAnswer('tie'); }
+    else if (ev.key === 'n' || ev.key === 'N') { this.rankAnswer('tie'); }
+  };
 
   // React to sign-in / sign-out: load the right profile + entries.
   handleUser = async (u) => {
@@ -169,7 +184,7 @@ export default class ListeningJournal extends React.Component {
   backToArtist = () => this.setState({ view: 'library', activeAlbum: null, activeSong: null });
   backToAlbum = () => this.setState({ view: 'album', activeSong: null });
   parseSong(id) { const ci = id.indexOf(':'); const rest = id.slice(ci + 1); const di = rest.lastIndexOf('-'); return { artistId: id.slice(0, ci), albumId: rest.slice(0, di) }; }
-  openSong = (id) => { const p = this.parseSong(id); this.setState({ view: 'song', activeSong: id, activeArtist: p.artistId, activeAlbum: p.albumId }); };
+  openSong = (id) => { const p = this.parseSong(id); this.setState({ view: 'song', activeSong: id, activeArtist: p.artistId, activeAlbum: p.albumId, rankReturn: null }); };
   pickColorFilter = (name) => this.setState((s) => ({ colorFilter: s.colorFilter === name ? null : name }));
 
   // ---- account actions ----
@@ -246,6 +261,71 @@ export default class ListeningJournal extends React.Component {
   };
   doAccept = async (fid) => { await acceptRequest(fid); this.loadFriends(); };
   doRemoveFriend = async (fid) => { await removeFriendship(fid); this.loadFriends(); };
+
+  // ---- song ranker ----
+  startRank = async (artistId) => {
+    const ar = findArtist(artistId);
+    const pool = SONGS.filter((s) => s.artistId === artistId).map((s) => s.id);
+    const key = artistId + ':all';
+    this.setState({ view: 'rank', rankKey: key, rankPoolMeta: { artistId, label: ar.name }, activeArtist: artistId, rankLoading: true, rankResultView: false, rankReturn: null, accountMenu: false });
+    const valid = (st) => st && Array.isArray(st.pool) && st.pool.length === pool.length;
+    let cloud = null, local = null;
+    if (this.state.user) { try { cloud = await loadRankSession(this.state.user.id, key); } catch (e) {} }
+    try { const raw = localStorage.getItem('lj-rank-' + key); if (raw) local = JSON.parse(raw); } catch (e) {}
+    let saved = null;
+    if (valid(cloud) && valid(local)) saved = (local.cmps || 0) > (cloud.cmps || 0) ? local : cloud;
+    else if (valid(cloud)) saved = cloud; else if (valid(local)) saved = local;
+    const rankState = saved || initRank(pool);
+    // if the local crash-buffer is ahead of the cloud, push it up
+    if (this.state.user && saved && saved === local) { try { saveRankSession(this.state.user.id, key, local); } catch (e) {} }
+    this.setState({ rankState, rankLoading: false, rankResultView: !!(rankState.done) });
+  };
+
+  // Immediate local save (crash net) + debounced cloud save (durable, cross-device).
+  saveRank = (state) => {
+    const key = this.state.rankKey; if (!key) return;
+    try { localStorage.setItem('lj-rank-' + key, JSON.stringify(state)); } catch (e) {}
+    if (this.state.user) {
+      const uid = this.state.user.id;
+      clearTimeout(this.rankSaveTimer);
+      this.rankSaveTimer = setTimeout(() => saveRankSession(uid, key, state), 800);
+    }
+  };
+
+  rankAnswer = (choice) => {
+    if (!this.state.rankState || this.state.rankState.done) return;
+    const ns = choose(this.state.rankState, choice);
+    this.setState({ rankState: ns, rankResultView: !!ns.done });
+    this.saveRank(ns);
+  };
+  rankEndEarly = () => {
+    const s = JSON.parse(JSON.stringify(this.state.rankState));
+    s.result = roughOrder(s); s.done = true; s.endedEarly = true;
+    this.setState({ rankState: s, rankResultView: true });
+    this.saveRank(s);
+  };
+  rankResume = () => this.setState({ rankResultView: false });
+  rankRestart = () => {
+    try { if (!window.confirm('Start this ranking over? Your current order will be cleared.')) return; } catch (e) {}
+    const pool = SONGS.filter((s) => s.artistId === this.state.rankPoolMeta.artistId).map((s) => s.id);
+    const ns = initRank(pool);
+    this.setState({ rankState: ns, rankResultView: false });
+    this.saveRank(ns);
+  };
+  rankMove = (from, to) => {
+    const s = JSON.parse(JSON.stringify(this.state.rankState));
+    const r = (s.result || ranking(s)).slice();
+    if (to < 0 || to >= r.length || from < 0 || from >= r.length) return;
+    const [x] = r.splice(from, 1); r.splice(to, 0, x);
+    s.result = r; s.done = true;
+    this.setState({ rankState: s });
+    this.saveRank(s);
+  };
+  backToRank = () => this.setState({ view: 'rank', activeSong: null });
+  journalFromRank = (songId) => {
+    const p = this.parseSong(songId);
+    this.setState({ view: 'song', activeSong: songId, activeArtist: p.artistId, activeAlbum: p.albumId, rankReturn: this.state.rankKey });
+  };
 
   hexOf(name) { const p = PALETTE.find((x) => x.name === name); return p ? p.hex : '#ccc'; }
   starStr(n) { return '★'.repeat(n) + '☆'.repeat(5 - n); }
@@ -505,6 +585,9 @@ export default class ListeningJournal extends React.Component {
               <div style={css('font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:' + vals.ar.accent + ';')}>The Eras Of</div>
               <h1 style={css("margin:6px 0 0; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:40px; color:#3a2530;")}>{vals.ar.name}</h1>
             </div>
+            <button onClick={() => this.startRank(this.state.activeArtist)} style={css('display:flex; align-items:center; justify-content:center; gap:10px; width:100%; font-family:Quicksand,sans-serif; font-size:14px; font-weight:700; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid ' + vals.ar.accent + '; background:' + vals.ar.accent + '14; color:' + vals.ar.accent + '; margin-bottom:22px;')}>
+              <span style={css('font-size:17px;')}>⚔</span> Rank all {SONGS.filter((s) => s.artistId === this.state.activeArtist).length} songs, head to head
+            </button>
             <div style={css('display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:18px;')}>
               {vals.albumCards.map((a, idx) => (
                 <div key={idx} onClick={a.open} style={css(a.cardStyle)}>
@@ -550,7 +633,9 @@ export default class ListeningJournal extends React.Component {
         {/* SONG EDITOR */}
         {vals.isEditor && (
           <div style={css('max-width:820px; margin:0 auto; padding:26px 32px 70px;')}>
-            <button onClick={vals.backToAlbum} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>{vals.backLabel}</button>
+            {this.state.rankReturn
+              ? <button onClick={this.backToRank} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>← Back to ranking</button>
+              : <button onClick={vals.backToAlbum} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>{vals.backLabel}</button>}
             <div style={css(vals.editorHeaderStyle)}>
               <div style={css('display:flex; align-items:center; gap:12px; font-size:12px; font-weight:700; letter-spacing:2px; text-transform:uppercase; color:' + vals.e.accent + '; flex-wrap:wrap;')}>
                 <span>{vals.e.artist}</span>
@@ -790,6 +875,92 @@ export default class ListeningJournal extends React.Component {
             </div>
           </div>
         )}
+
+        {this.state.view === 'rank' && this.state.rankState && (() => {
+          const S = this.state;
+          const rs = S.rankState;
+          const meta = S.rankPoolMeta || { artistId: 'taylor', label: 'Taylor Swift' };
+          const ar = findArtist(meta.artistId) || {};
+          const accent = ar.accent || '#a23a63';
+          const showResult = rs.done || S.rankResultView;
+          const back = (
+            <button onClick={() => this.openArtist(meta.artistId)} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>← {meta.label}</button>
+          );
+          if (!showResult) {
+            const pair = currentPair(rs);
+            if (!pair) return (<div style={css('max-width:760px; margin:0 auto; padding:26px 32px;')}>{back}<div style={css('color:#9a6a7c;')}>Loading…</div></div>);
+            const pct = rankProgress(rs);
+            const card = (id, choice) => {
+              const m = songMeta(id) || { title: id, album: '', accent };
+              return (
+                <div onClick={() => this.rankAnswer(choice)} style={css('flex:1; min-width:240px; background:#fffdfb; border:2px solid ' + m.accent + '55; border-radius:18px; padding:26px 22px; cursor:pointer; text-align:center; box-shadow:0 2px 0 rgba(122,41,71,0.04);')}>
+                  <div style={css('font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:' + m.accent + '; margin-bottom:8px;')}>{m.album}</div>
+                  <div style={css("font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:27px; color:#3a2530; line-height:1.15;")}>{m.title}</div>
+                  <button onClick={(ev) => { ev.stopPropagation(); this.journalFromRank(id); }} style={css('margin-top:16px; font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:6px 14px; border-radius:16px; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63;')}>✎ Journal</button>
+                </div>
+              );
+            };
+            return (
+              <div style={css('max-width:760px; margin:0 auto; padding:26px 32px 70px;')}>
+                {back}
+                <div style={css('text-align:center; margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Ranking {meta.label}</div>
+                <div style={css('text-align:center; font-size:13px; color:#9a6a7c; margin-bottom:10px;')}>Battle #{rs.cmps + 1} · {pct}% sorted</div>
+                <div style={css('height:8px; border-radius:8px; background:#f0d7e1; overflow:hidden; margin-bottom:26px;')}><div style={css('height:100%; width:' + pct + '%; background:' + accent + ';')}></div></div>
+                <div style={css("text-align:center; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:22px; color:#6b2440; margin-bottom:20px;")}>Which do you like more?</div>
+                <div style={css('display:flex; gap:16px; align-items:stretch; flex-wrap:wrap; margin-bottom:22px;')}>
+                  {card(pair[0], 'a')}
+                  <div style={css('display:flex; align-items:center; justify-content:center; font-family:Quicksand,sans-serif; font-weight:700; color:#c98aa4; font-size:13px;')}>vs</div>
+                  {card(pair[1], 'b')}
+                </div>
+                <div style={css('display:flex; gap:10px; justify-content:center; flex-wrap:wrap;')}>
+                  <button onClick={() => this.rankAnswer('tie')} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:#fffdfb; color:#a23a63;')}>I like both</button>
+                  <button onClick={() => this.rankAnswer('tie')} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:#fffdfb; color:#a23a63;')}>No opinion</button>
+                  <button onClick={this.rankEndEarly} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>End early</button>
+                </div>
+                <div style={css('text-align:center; margin-top:22px; font-size:12px; color:#b58ea0;')}>✓ Saved automatically — close anytime and pick up right here. Tip: use ← / → keys.</div>
+              </div>
+            );
+          }
+          // ----- result / edit view -----
+          const order = ranking(rs);
+          return (
+            <div style={css('max-width:720px; margin:0 auto; padding:26px 32px 70px;')}>
+              {back}
+              <div style={css('margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Your ranking</div>
+              <h1 style={css("margin:0 0 14px; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:36px; color:#6b2440;")}>{meta.label}, ranked</h1>
+              {rs.endedEarly
+                ? <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:12px; padding:12px 16px; margin-bottom:18px; font-size:13px; color:#9a6a7c;')}>Ended early, so this is a rough draft — drag songs or use the arrows to fix it, or <span onClick={this.rankResume} style={css('color:#a23a63; font-weight:700; cursor:pointer;')}>resume sorting</span>. Saved automatically.</div>
+                : <div style={css('font-size:13px; color:#9a6a7c; margin-bottom:18px;')}>Drag a song, or use the arrows, to fine-tune any placement. Saved automatically.</div>}
+              <div style={css('background:#fffdfb; border:1.5px solid #f0d7e1; border-radius:16px; overflow:hidden;')}>
+                {order.map((id, i) => {
+                  const m = songMeta(id) || { title: id, album: '', accent };
+                  return (
+                    <div key={id}
+                      draggable
+                      onDragStart={() => this.setState({ rankDrag: i })}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => { e.preventDefault(); this.rankMove(this.state.rankDrag, i); }}
+                      style={css('display:flex; align-items:center; gap:10px; padding:10px 14px; border-top:' + (i ? '1px solid #f4e2ea' : 'none') + '; background:' + (S.rankDrag === i ? '#fdeef4' : 'transparent') + ';')}>
+                      <span style={css('font-size:13px; font-weight:700; color:#c98aa4; width:34px; text-align:right;')}>{i + 1}</span>
+                      <span style={css('width:4px; height:28px; border-radius:4px; background:' + m.accent + '; flex:none;')}></span>
+                      <div style={css('flex:1; min-width:0;')}>
+                        <div style={css('font-weight:700; color:#3a2530; font-size:15px;')}>{m.title}</div>
+                        <div style={css('font-size:11px; color:#9a6a7c;')}>{m.album}</div>
+                      </div>
+                      <button onClick={() => this.rankMove(i, i - 1)} title="Move up" style={css('cursor:pointer; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63; border-radius:8px; width:28px; height:28px; font-size:13px; line-height:1;')}>↑</button>
+                      <button onClick={() => this.rankMove(i, i + 1)} title="Move down" style={css('cursor:pointer; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63; border-radius:8px; width:28px; height:28px; font-size:13px; line-height:1;')}>↓</button>
+                      <button onClick={() => this.journalFromRank(id)} title="Journal this song" style={css('cursor:pointer; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63; border-radius:8px; width:28px; height:28px; font-size:13px; line-height:1;')}>✎</button>
+                      <span title="Drag to move" style={css('cursor:grab; color:#cbb3bf; font-size:16px; padding:0 2px;')}>⠿</span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div style={css('text-align:center; margin-top:20px;')}>
+                <button onClick={this.rankRestart} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:8px 16px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>Start this ranking over</button>
+              </div>
+            </div>
+          );
+        })()}
 
         {this.state.authView === 'auth' && (
           <div onClick={this.closeAuth} style={css('position:fixed; inset:0; background:rgba(58,37,48,0.4); display:flex; align-items:center; justify-content:center; z-index:50; padding:20px;')}>

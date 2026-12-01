@@ -130,3 +130,19 @@ export async function friendsFeed(meId) {
   const map = {}; (profs || []).forEach((p) => { map[p.id] = p; });
   return rows.map((r) => ({ songId: r.song_id, by: map[r.user_id] || { handle: 'unknown' }, entry: fromRow(r) }));
 }
+
+// ---- song ranker sessions ----
+export async function loadRankSession(userId, poolKey) {
+  if (!hasBackend) return null;
+  const { data } = await supabase.from('rank_sessions').select('state').eq('user_id', userId).eq('pool_key', poolKey).maybeSingle();
+  return data ? data.state : null;
+}
+export async function saveRankSession(userId, poolKey, state) {
+  if (!hasBackend) return;
+  try {
+    await supabase.from('rank_sessions').upsert(
+      { user_id: userId, pool_key: poolKey, state, updated_at: new Date().toISOString() },
+      { onConflict: 'user_id,pool_key' },
+    );
+  } catch (e) {}
+}
