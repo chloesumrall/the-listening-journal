@@ -4,7 +4,24 @@ import {
   hasBackend, getSessionUser, onAuth, signUpEmail, signInEmail, signOutUser,
   getProfile, createProfile, loadEntries, saveEntryRow, importLocal,
   searchUsers, sendRequest, incomingRequests, listFriends, acceptRequest, removeFriendship, friendsFeed,
+  loadRankSession, saveRankSession,
+  loadCollection, saveCollection,
 } from './db';
+import * as classicEng from './rank';
+import * as quickEng from './rankquick';
+import { TS_VARIANTS, variantsByAlbum } from './variants';
+import { coverUrl } from './vinylCovers';
+
+// Two interchangeable sorting engines, chosen by the saved state's `mode`.
+// Sessions saved before quick mode existed have no `mode`, so they default to
+// classic — keeping every existing ranking working untouched.
+const engineFor = (s) => (s && s.mode === 'quick' ? quickEng : classicEng);
+const engInit = (pool, mode) => (mode === 'quick' ? quickEng.initRank(pool) : classicEng.initRank(pool));
+const curPair = (s) => engineFor(s).currentPair(s);
+const engChoose = (s, c) => engineFor(s).choose(s, c);
+const engProgress = (s) => engineFor(s).progress(s);
+const engRanking = (s) => engineFor(s).ranking(s);
+const engRough = (s) => engineFor(s).roughOrder(s);
 
 const songMeta = (id) => SONGS.find((s) => s.id === id) || null;
 
@@ -62,8 +79,13 @@ export default class ListeningJournal extends React.Component {
     authView: null, authMode: 'login', accountMenu: false,
     fEmail: '', fPassword: '', fHandle: '', fDisplay: '', authMsg: '', authBusy: false,
     friendQuery: '', friendResults: [], requested: {}, incoming: [], friends: [], feed: [], friendsLoading: false,
+    rankKey: null, rankState: null, rankPoolMeta: null, rankLoading: false, rankResultView: false, rankReturn: null, rankDrag: null,
+    collectionArtist: null, collection: { items: {}, custom: [] }, collectionLoading: false,
+    collectionFilter: 'all', collectionFormat: 'all', collectionAdd: null,
   };
   saveTimers = {};
+  rankSaveTimer = null;
+  collectionSaveTimer = null;
 
   componentDidMount() {
     try {
@@ -85,8 +107,19 @@ export default class ListeningJournal extends React.Component {
       getSessionUser().then((u) => this.handleUser(u)).catch(() => this.setState({ authReady: true }));
       this.unsub = onAuth((u) => this.handleUser(u));
     }
+    window.addEventListener('keydown', this.onRankKey);
   }
-  componentWillUnmount() { if (this.unsub) this.unsub(); }
+  componentWillUnmount() { if (this.unsub) this.unsub(); window.removeEventListener('keydown', this.onRankKey); }
+
+  // Keyboard shortcuts during a battle: ← / → to pick, B both, N no opinion.
+  onRankKey = (ev) => {
+    const S = this.state;
+    if (S.view !== 'rank' || !S.rankState || S.rankState.done || S.rankResultView) return;
+    if (ev.key === 'ArrowLeft') { ev.preventDefault(); this.rankAnswer('a'); }
+    else if (ev.key === 'ArrowRight') { ev.preventDefault(); this.rankAnswer('b'); }
+    else if (ev.key === 'b' || ev.key === 'B') { this.rankAnswer('tie'); }
+    else if (ev.key === 'n' || ev.key === 'N') { this.rankAnswer('tie'); }
+  };
 
   // React to sign-in / sign-out: load the right profile + entries.
   handleUser = async (u) => {
@@ -169,7 +202,7 @@ export default class ListeningJournal extends React.Component {
   backToArtist = () => this.setState({ view: 'library', activeAlbum: null, activeSong: null });
   backToAlbum = () => this.setState({ view: 'album', activeSong: null });
   parseSong(id) { const ci = id.indexOf(':'); const rest = id.slice(ci + 1); const di = rest.lastIndexOf('-'); return { artistId: id.slice(0, ci), albumId: rest.slice(0, di) }; }
-  openSong = (id) => { const p = this.parseSong(id); this.setState({ view: 'song', activeSong: id, activeArtist: p.artistId, activeAlbum: p.albumId }); };
+  openSong = (id) => { const p = this.parseSong(id); this.setState({ view: 'song', activeSong: id, activeArtist: p.artistId, activeAlbum: p.albumId, rankReturn: null }); };
   pickColorFilter = (name) => this.setState((s) => ({ colorFilter: s.colorFilter === name ? null : name }));
 
   // ---- account actions ----
@@ -246,6 +279,132 @@ export default class ListeningJournal extends React.Component {
   };
   doAccept = async (fid) => { await acceptRequest(fid); this.loadFriends(); };
   doRemoveFriend = async (fid) => { await removeFriendship(fid); this.loadFriends(); };
+
+  // ---- song ranker ----
+  startRank = async (artistId, mode = 'classic') => {
+    const ar = findArtist(artistId);
+    const pool = SONGS.filter((s) => s.artistId === artistId).map((s) => s.id);
+    // classic and quick sessions are stored separately so both can be in progress
+    const key = artistId + (mode === 'quick' ? ':all-quick' : ':all');
+    this.setState({ view: 'rank', rankKey: key, rankPoolMeta: { artistId, label: ar.name, mode }, activeArtist: artistId, rankLoading: true, rankResultView: false, rankReturn: null, accountMenu: false });
+    const valid = (st) => st && Array.isArray(st.pool) && st.pool.length === pool.length;
+    let cloud = null, local = null;
+    if (this.state.user) { try { cloud = await loadRankSession(this.state.user.id, key); } catch (e) {} }
+    try { const raw = localStorage.getItem('lj-rank-' + key); if (raw) local = JSON.parse(raw); } catch (e) {}
+    let saved = null;
+    if (valid(cloud) && valid(local)) saved = (local.cmps || 0) > (cloud.cmps || 0) ? local : cloud;
+    else if (valid(cloud)) saved = cloud; else if (valid(local)) saved = local;
+    const rankState = saved || engInit(pool, mode);
+    // if the local crash-buffer is ahead of the cloud, push it up
+    if (this.state.user && saved && saved === local) { try { saveRankSession(this.state.user.id, key, local); } catch (e) {} }
+    this.setState({ rankState, rankLoading: false, rankResultView: !!(rankState.done) });
+  };
+
+  // Immediate local save (crash net) + debounced cloud save (durable, cross-device).
+  saveRank = (state) => {
+    const key = this.state.rankKey; if (!key) return;
+    try { localStorage.setItem('lj-rank-' + key, JSON.stringify(state)); } catch (e) {}
+    if (this.state.user) {
+      const uid = this.state.user.id;
+      clearTimeout(this.rankSaveTimer);
+      this.rankSaveTimer = setTimeout(() => saveRankSession(uid, key, state), 800);
+    }
+  };
+
+  rankAnswer = (choice) => {
+    if (!this.state.rankState || this.state.rankState.done) return;
+    const ns = engChoose(this.state.rankState, choice);
+    this.setState({ rankState: ns, rankResultView: !!ns.done });
+    this.saveRank(ns);
+  };
+  rankEndEarly = () => {
+    const s = JSON.parse(JSON.stringify(this.state.rankState));
+    s.result = engRough(s); s.done = true; s.endedEarly = true;
+    this.setState({ rankState: s, rankResultView: true });
+    this.saveRank(s);
+  };
+  // Quick sorter: peek at the live ranking without stopping the sort.
+  rankPeek = () => this.setState({ rankResultView: true });
+  // Go back to battling: clears any "ended early"/edit freeze so the underlying
+  // sort (merge progress or ratings, both intact) continues from where it was.
+  rankResume = () => {
+    const s = JSON.parse(JSON.stringify(this.state.rankState));
+    s.done = false; s.result = null; s.endedEarly = false;
+    this.setState({ rankState: s, rankResultView: false });
+    this.saveRank(s);
+  };
+  rankRestart = () => {
+    try { if (!window.confirm('Start this ranking over? Your current order will be cleared.')) return; } catch (e) {}
+    const meta = this.state.rankPoolMeta || {};
+    const pool = SONGS.filter((s) => s.artistId === meta.artistId).map((s) => s.id);
+    const ns = engInit(pool, meta.mode);
+    this.setState({ rankState: ns, rankResultView: false });
+    this.saveRank(ns);
+  };
+  rankMove = (from, to) => {
+    const s = JSON.parse(JSON.stringify(this.state.rankState));
+    const r = (s.result || engRanking(s)).slice();
+    if (to < 0 || to >= r.length || from < 0 || from >= r.length) return;
+    const [x] = r.splice(from, 1); r.splice(to, 0, x);
+    s.result = r; s.done = true;
+    this.setState({ rankState: s });
+    this.saveRank(s);
+  };
+  backToRank = () => this.setState({ view: 'rank', activeSong: null });
+  journalFromRank = (songId) => {
+    const p = this.parseSong(songId);
+    this.setState({ view: 'song', activeSong: songId, activeArtist: p.artistId, activeAlbum: p.albumId, rankReturn: this.state.rankKey });
+  };
+
+  // ---------- collection tracker (vinyl / CD) ----------
+  startCollection = async (artistId) => {
+    this.setState({ view: 'collection', collectionArtist: artistId, activeArtist: artistId, collectionLoading: true, collectionFilter: 'all', collectionFormat: 'all', collectionAdd: null, accountMenu: false });
+    const key = 'lj-collection-' + artistId;
+    const norm = (c) => ({ items: (c && c.items) || {}, custom: (c && c.custom) || [] });
+    let cloud = null, local = null;
+    if (this.state.user) { try { cloud = await loadCollection(this.state.user.id, artistId); } catch (e) {} }
+    try { const raw = localStorage.getItem(key); if (raw) local = JSON.parse(raw); } catch (e) {}
+    const cN = cloud ? norm(cloud) : null, lN = local ? norm(local) : null;
+    let data;
+    if (cN && lN) data = (Object.keys(lN.items).length > Object.keys(cN.items).length) ? lN : cN;
+    else data = cN || lN || { items: {}, custom: [] };
+    this.setState({ collection: data, collectionLoading: false });
+    if (this.state.user && lN && !cN) { try { saveCollection(this.state.user.id, artistId, data); } catch (e) {} }
+  };
+  saveCollectionState = (data) => {
+    try { localStorage.setItem('lj-collection-' + this.state.collectionArtist, JSON.stringify(data)); } catch (e) {}
+    if (this.state.user) {
+      const uid = this.state.user.id, aid = this.state.collectionArtist;
+      clearTimeout(this.collectionSaveTimer);
+      this.collectionSaveTimer = setTimeout(() => saveCollection(uid, aid, data), 800);
+    }
+  };
+  setCollStatus = (variantId, status) => {
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    const cur = data.items[variantId];
+    if (cur && cur.status === status) delete data.items[variantId]; // tapping the active state clears it
+    else data.items[variantId] = { status, signed: cur ? !!cur.signed : false };
+    this.setState({ collection: data }); this.saveCollectionState(data);
+  };
+  toggleSigned = (variantId) => {
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    const cur = data.items[variantId]; if (!cur) return;
+    cur.signed = !cur.signed;
+    this.setState({ collection: data }); this.saveCollectionState(data);
+  };
+  addCustomVariant = (v) => {
+    if (!v || !v.name || !v.album) return;
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    const id = 'custom-' + Date.now().toString(36);
+    data.custom.push({ id, album: v.album, format: v.format || 'vinyl', name: v.name, colors: [v.color || '#c9ccd2'], note: 'Added by you', custom: true });
+    data.items[id] = { status: 'owned', signed: !!v.signed };
+    this.setState({ collection: data, collectionAdd: null }); this.saveCollectionState(data);
+  };
+  removeCustomVariant = (id) => {
+    const data = JSON.parse(JSON.stringify(this.state.collection));
+    data.custom = data.custom.filter((c) => c.id !== id); delete data.items[id];
+    this.setState({ collection: data }); this.saveCollectionState(data);
+  };
 
   hexOf(name) { const p = PALETTE.find((x) => x.name === name); return p ? p.hex : '#ccc'; }
   starStr(n) { return '★'.repeat(n) + '☆'.repeat(5 - n); }
@@ -505,6 +664,25 @@ export default class ListeningJournal extends React.Component {
               <div style={css('font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:' + vals.ar.accent + ';')}>The Eras Of</div>
               <h1 style={css("margin:6px 0 0; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:40px; color:#3a2530;")}>{vals.ar.name}</h1>
             </div>
+            <div style={css('display:flex; gap:12px; flex-wrap:wrap; margin-bottom:22px;')}>
+              <button onClick={() => this.startRank(this.state.activeArtist, 'quick')} style={css('flex:1; min-width:240px; display:flex; flex-direction:column; align-items:flex-start; gap:3px; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid ' + vals.ar.accent + '; background:' + vals.ar.accent + '; color:#fff; text-align:left;')}>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:14px; font-weight:700;')}>⚡ Quick sort</span>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; opacity:0.9;')}>A strong ranking in a few hundred battles — stop whenever you like</span>
+              </button>
+              <button onClick={() => this.startRank(this.state.activeArtist, 'classic')} style={css('flex:1; min-width:240px; display:flex; flex-direction:column; align-items:flex-start; gap:3px; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid ' + vals.ar.accent + '; background:' + vals.ar.accent + '14; color:' + vals.ar.accent + '; text-align:left;')}>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:14px; font-weight:700;')}>⚔ Classic sort</span>
+                <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; opacity:0.85;')}>Rank all {SONGS.filter((s) => s.artistId === this.state.activeArtist).length} songs head to head — most precise</span>
+              </button>
+            </div>
+            {this.state.activeArtist === 'taylor' && (
+              <button onClick={() => this.startCollection(this.state.activeArtist)} style={css('display:flex; align-items:center; gap:12px; width:100%; cursor:pointer; padding:14px 18px; border-radius:14px; border:1.5px solid #e6c2d2; background:#fffdfb; text-align:left; margin-bottom:22px;')}>
+                <span style={css('font-size:20px;')}>💿</span>
+                <span style={css('display:flex; flex-direction:column; gap:2px;')}>
+                  <span style={css('font-family:Quicksand,sans-serif; font-size:14px; font-weight:700; color:#a23a63;')}>Collection — track your vinyl &amp; CDs</span>
+                  <span style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:600; color:#9a6a7c;')}>Mark every variant you own or want, across all the eras</span>
+                </span>
+              </button>
+            )}
             <div style={css('display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:18px;')}>
               {vals.albumCards.map((a, idx) => (
                 <div key={idx} onClick={a.open} style={css(a.cardStyle)}>
@@ -550,7 +728,9 @@ export default class ListeningJournal extends React.Component {
         {/* SONG EDITOR */}
         {vals.isEditor && (
           <div style={css('max-width:820px; margin:0 auto; padding:26px 32px 70px;')}>
-            <button onClick={vals.backToAlbum} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>{vals.backLabel}</button>
+            {this.state.rankReturn
+              ? <button onClick={this.backToRank} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>← Back to ranking</button>
+              : <button onClick={vals.backToAlbum} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>{vals.backLabel}</button>}
             <div style={css(vals.editorHeaderStyle)}>
               <div style={css('display:flex; align-items:center; gap:12px; font-size:12px; font-weight:700; letter-spacing:2px; text-transform:uppercase; color:' + vals.e.accent + '; flex-wrap:wrap;')}>
                 <span>{vals.e.artist}</span>
@@ -790,6 +970,250 @@ export default class ListeningJournal extends React.Component {
             </div>
           </div>
         )}
+
+        {this.state.view === 'collection' && (() => {
+          const S = this.state;
+          const artist = findArtist(S.collectionArtist) || { name: 'Collection', albums: [] };
+          const accent = artist.accent || '#a23a63';
+          const albumIds = artist.albums.map((a) => a.id);
+          const albumName = {}; const albumAccent = {};
+          artist.albums.forEach((a) => { albumName[a.id] = a.name; albumAccent[a.id] = a.accent; });
+          const all = TS_VARIANTS.concat(S.collection.custom || []);
+          const items = S.collection.items || {};
+          const statusOf = (id) => (items[id] ? items[id].status : null);
+          const fmtOk = (v) => S.collectionFormat === 'all' || v.format === S.collectionFormat;
+          const filterOk = (v) => {
+            const st = statusOf(v.id);
+            if (S.collectionFilter === 'owned') return st === 'owned';
+            if (S.collectionFilter === 'wishlist') return st === 'wishlist';
+            if (S.collectionFilter === 'missing') return !st;
+            return true;
+          };
+          const scoped = all.filter(fmtOk);
+          const visible = scoped.filter(filterOk);
+          const ownedCount = scoped.filter((v) => statusOf(v.id) === 'owned').length;
+          const wishCount = scoped.filter((v) => statusOf(v.id) === 'wishlist').length;
+          const totalCount = scoped.length;
+          const pctOwned = totalCount ? Math.round((ownedCount / totalCount) * 100) : 0;
+          const order = {}; albumIds.forEach((id, i) => { order[id] = i; });
+          const groups = {}; visible.forEach((v) => { (groups[v.album] = groups[v.album] || []).push(v); });
+          const groupList = Object.keys(groups).sort((a, b) => (order[a] ?? 99) - (order[b] ?? 99));
+          const albCounts = (aid) => { const inAlb = scoped.filter((v) => v.album === aid); return { owned: inAlb.filter((v) => statusOf(v.id) === 'owned').length, total: inAlb.length }; };
+
+          const disc = (v, size) => {
+            const c = (v.colors && v.colors.length) ? v.colors : ['#c9ccd2'];
+            const img = v.img || coverUrl(v.id) || (items[v.id] && items[v.id].photo);
+            const tile = 'width:' + size + 'px; height:' + size + 'px; border-radius:12px; overflow:hidden; box-shadow:0 2px 6px rgba(60,20,40,0.12); display:flex; align-items:center; justify-content:center; ';
+            if (img) return (<div style={css(tile + 'background-image:url(' + img + '); background-size:cover; background-position:center;')}></div>);
+            const isCD = v.format === 'cd';
+            const c2 = c.length > 1 ? c[1] : c[0];
+            const fill = isCD
+              ? 'conic-gradient(from 20deg, #dfe1e5, ' + c[0] + '88, #eef0f3, ' + c2 + '88, #dfe1e5)'
+              : (c.length > 1 ? 'conic-gradient(from 200deg, ' + c[0] + ', ' + c[1] + ', ' + c[0] + ')' : 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.35), ' + c[0] + ' 62%)');
+            return (
+              <div style={css(tile + 'background:#faf6f1;')}>
+                <div style={css('position:relative; width:92%; height:92%; border-radius:50%; background:' + fill + '; box-shadow:inset 0 0 0 2px rgba(0,0,0,0.16), 0 1px 3px rgba(60,20,40,0.12);')}>
+                  <div style={css('position:absolute; inset:16%; border-radius:50%; border:1px solid rgba(0,0,0,0.11);')}></div>
+                  <div style={css('position:absolute; inset:27%; border-radius:50%; border:1px solid rgba(0,0,0,0.09);')}></div>
+                  <div style={css('position:absolute; inset:' + (isCD ? '31%' : '37%') + '; border-radius:50%; background:' + (isCD ? 'radial-gradient(circle,#eceef1,#cfd3d9)' : '#f3ece4') + '; display:flex; align-items:center; justify-content:center;')}>
+                    <div style={css('width:' + (isCD ? '36%' : '15%') + '; height:' + (isCD ? '36%' : '15%') + '; border-radius:50%; background:' + (isCD ? '#f6f2ec' : '#e9ded2') + '; box-shadow:inset 0 0 0 1px rgba(0,0,0,0.14);')}></div>
+                  </div>
+                </div>
+              </div>
+            );
+          };
+
+          const tab = (key, label) => (
+            <button key={key} onClick={() => this.setState({ collectionFilter: key })} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:7px 14px; border-radius:18px; border:1.5px solid ' + (S.collectionFilter === key ? accent : '#e6c2d2') + '; background:' + (S.collectionFilter === key ? accent : 'transparent') + '; color:' + (S.collectionFilter === key ? '#fff' : '#a23a63') + ';')}>{label}</button>
+          );
+          const fmtBtn = (key, label) => (
+            <button key={key} onClick={() => this.setState({ collectionFormat: key })} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:6px 12px; border-radius:16px; border:1px solid ' + (S.collectionFormat === key ? accent : '#e6c2d2') + '; background:' + (S.collectionFormat === key ? accent + '18' : 'transparent') + '; color:' + (S.collectionFormat === key ? accent : '#b58ea0') + ';')}>{label}</button>
+          );
+          const smallBtn = 'font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:7px 0; border-radius:16px; flex:1;';
+
+          const card = (v) => {
+            const rec = items[v.id]; const st = rec ? rec.status : null;
+            const owned = st === 'owned', wish = st === 'wishlist';
+            return (
+              <div key={v.id} style={css('background:#fffdfb; border:1.5px solid ' + (owned ? accent + '66' : '#f0e2ea') + '; border-radius:16px; padding:16px 14px; display:flex; flex-direction:column; align-items:center; gap:9px; text-align:center;')}>
+                {disc(v, 92)}
+                <div style={css('font-weight:700; color:#3a2530; font-size:13.5px; line-height:1.22; min-height:33px;')}>{v.name}</div>
+                <div style={css('display:flex; gap:5px; flex-wrap:wrap; justify-content:center;')}>
+                  <span style={css('font-size:9.5px; font-weight:700; letter-spacing:0.5px; text-transform:uppercase; color:#b58ea0; border:1px solid #efd9e3; border-radius:9px; padding:2px 7px;')}>{v.format === 'cd' ? 'CD' : 'Vinyl'}</span>
+                  {v.note && <span style={css('font-size:9.5px; font-weight:700; color:#a23a63; background:#faf1f5; border-radius:9px; padding:2px 7px;')}>{v.note}</span>}
+                  {owned && rec.signed && <span style={css('font-size:9.5px; font-weight:700; color:#8a6d1f; background:#f6edcf; border-radius:9px; padding:2px 7px;')}>✒ Signed</span>}
+                </div>
+                <div style={css('display:flex; gap:7px; width:100%; margin-top:2px;')}>
+                  <button onClick={() => this.setCollStatus(v.id, 'owned')} style={css(smallBtn + 'border:1.5px solid ' + accent + '; background:' + (owned ? accent : 'transparent') + '; color:' + (owned ? '#fff' : accent) + ';')}>{owned ? '✓ Collected' : 'Collect'}</button>
+                  <button onClick={() => this.setCollStatus(v.id, 'wishlist')} style={css(smallBtn + 'border:1.5px solid ' + (wish ? '#d94f8a' : '#e6c2d2') + '; background:' + (wish ? '#d94f8a' : 'transparent') + '; color:' + (wish ? '#fff' : '#b58ea0') + ';')}>{wish ? '♥ Wishlist' : '♡ Want'}</button>
+                </div>
+                {owned && <button onClick={() => this.toggleSigned(v.id)} style={css('font-family:Quicksand,sans-serif; font-size:11px; font-weight:700; cursor:pointer; background:none; border:none; color:' + (rec.signed ? '#8a6d1f' : '#b58ea0') + '; padding:0;')}>{rec.signed ? '✒ Signed copy — tap to unmark' : 'Mark as signed'}</button>}
+                {v.custom && <button onClick={() => this.removeCustomVariant(v.id)} style={css('font-family:Quicksand,sans-serif; font-size:10.5px; font-weight:700; cursor:pointer; background:none; border:none; color:#c58; padding:0;')}>Remove</button>}
+              </div>
+            );
+          };
+
+          const draft = S.collectionAdd;
+          return (
+            <div style={css('max-width:1040px; margin:0 auto; padding:26px 32px 70px;')}>
+              <button onClick={() => this.openArtist(S.collectionArtist)} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:14px;")}>← {artist.name}</button>
+              <div style={css('margin-bottom:4px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Collection</div>
+              <h1 style={css("margin:0 0 14px; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:34px; color:#6b2440;")}>{artist.name} — vinyl &amp; CDs</h1>
+
+              <div style={css('background:#fffdfb; border:1.5px solid #f0e2ea; border-radius:16px; padding:16px 18px; margin-bottom:18px;')}>
+                <div style={css('display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:10px;')}>
+                  <span style={css("font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:24px; color:" + accent + ";")}>{ownedCount}</span>
+                  <span style={css('font-size:14px; color:#6b4a57;')}>of {totalCount} {S.collectionFormat === 'all' ? 'releases' : (S.collectionFormat === 'cd' ? 'CDs' : 'vinyls')} collected</span>
+                  <span style={css('margin-left:auto; font-size:13px; color:#9a6a7c;')}>♥ {wishCount} on your wishlist</span>
+                </div>
+                <div style={css('height:8px; border-radius:8px; background:#f0d7e1; overflow:hidden;')}><div style={css('height:100%; width:' + pctOwned + '%; background:' + accent + ';')}></div></div>
+              </div>
+
+              <div style={css('display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;')}>
+                {[['all', 'All'], ['owned', 'Collected'], ['wishlist', 'Wishlist'], ['missing', 'Not collected']].map(([k, l]) => tab(k, l))}
+                <span style={css('margin-left:auto; display:flex; gap:6px;')}>{[['all', 'All'], ['vinyl', 'Vinyl'], ['cd', 'CDs']].map(([k, l]) => fmtBtn(k, l))}</span>
+              </div>
+              <div style={css('margin-bottom:20px;')}>
+                <button onClick={() => this.setState({ collectionAdd: draft ? null : { album: albumIds[0], format: 'vinyl', name: '', color: '#b79ad8', signed: false } })} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:6px 12px; border-radius:16px; border:1px dashed #d9b9c8; background:transparent; color:#a23a63;')}>{draft ? '× Close' : '+ Add a variant'}</button>
+              </div>
+
+              {draft && (
+                <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:14px; padding:16px; margin-bottom:22px; display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end;')}>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c;')}>Album
+                    <select value={draft.album} onChange={(e) => this.setState({ collectionAdd: { ...draft, album: e.target.value } })} style={css('font-family:Quicksand,sans-serif; font-size:13px; padding:7px 9px; border-radius:9px; border:1px solid #e6c2d2; background:#fff;')}>
+                      {albumIds.map((id) => <option key={id} value={id}>{albumName[id]}</option>)}
+                    </select>
+                  </label>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c;')}>Format
+                    <select value={draft.format} onChange={(e) => this.setState({ collectionAdd: { ...draft, format: e.target.value } })} style={css('font-family:Quicksand,sans-serif; font-size:13px; padding:7px 9px; border-radius:9px; border:1px solid #e6c2d2; background:#fff;')}>
+                      <option value="vinyl">Vinyl</option><option value="cd">CD</option>
+                    </select>
+                  </label>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c; flex:1; min-width:180px;')}>Name / color
+                    <input value={draft.name} placeholder="e.g. Lavender Marbled (signed)" onChange={(e) => this.setState({ collectionAdd: { ...draft, name: e.target.value } })} style={css('font-family:Quicksand,sans-serif; font-size:13px; padding:7px 9px; border-radius:9px; border:1px solid #e6c2d2; background:#fff;')} />
+                  </label>
+                  <label style={css('display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; color:#9a6a7c;')}>Color
+                    <input type="color" value={draft.color} onChange={(e) => this.setState({ collectionAdd: { ...draft, color: e.target.value } })} style={css('width:44px; height:34px; border-radius:8px; border:1px solid #e6c2d2; background:#fff; cursor:pointer;')} />
+                  </label>
+                  <button onClick={() => this.addCustomVariant(draft)} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:10px; border:none; background:' + accent + '; color:#fff;')}>Add to collection</button>
+                </div>
+              )}
+
+              {visible.length === 0
+                ? <div style={css('text-align:center; color:#9a6a7c; padding:40px 0; font-size:14px;')}>Nothing here with these filters yet.</div>
+                : groupList.map((aid) => {
+                  const ac = albCounts(aid);
+                  return (
+                    <div key={aid} style={css('margin-bottom:26px;')}>
+                      <div style={css('display:flex; align-items:center; gap:10px; margin-bottom:12px;')}>
+                        <span style={css('width:14px; height:14px; border-radius:50%; background:' + (albumAccent[aid] || accent) + '; flex:none;')}></span>
+                        <span style={css("font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:21px; color:#3a2530;")}>{albumName[aid] || aid}</span>
+                        <span style={css('font-size:12px; font-weight:700; color:#b58ea0;')}>{ac.owned} of {ac.total}</span>
+                      </div>
+                      <div style={css('display:grid; grid-template-columns:repeat(auto-fill,minmax(168px,1fr)); gap:14px;')}>
+                        {groups[aid].map((v) => card(v))}
+                      </div>
+                    </div>
+                  );
+                })}
+
+              <div style={css('text-align:center; margin-top:18px; font-size:12px; color:#b58ea0;')}>✓ Saved automatically. Signed/unsigned is tracked per copy — mark it right on any you’ve collected.</div>
+            </div>
+          );
+        })()}
+
+        {this.state.view === 'rank' && this.state.rankState && (() => {
+          const S = this.state;
+          const rs = S.rankState;
+          const meta = S.rankPoolMeta || { artistId: 'taylor', label: 'Taylor Swift' };
+          const ar = findArtist(meta.artistId) || {};
+          const accent = ar.accent || '#a23a63';
+          const showResult = rs.done || S.rankResultView;
+          const quick = rs.mode === 'quick';
+          const back = (
+            <button onClick={() => this.openArtist(meta.artistId)} style={css("background:none; border:none; cursor:pointer; font-family:'Quicksand',sans-serif; font-size:13px; font-weight:600; color:#a23a63; padding:6px 0; margin-bottom:16px;")}>← {meta.label}</button>
+          );
+          if (!showResult) {
+            const pair = curPair(rs);
+            if (!pair) return (<div style={css('max-width:760px; margin:0 auto; padding:26px 32px;')}>{back}<div style={css('color:#9a6a7c;')}>Loading…</div></div>);
+            const pct = engProgress(rs);
+            const peekable = quick && quickEng.canPeek(rs);
+            const card = (id, choice) => {
+              const m = songMeta(id) || { title: id, album: '', accent };
+              return (
+                <div onClick={() => this.rankAnswer(choice)} style={css('flex:1; min-width:240px; background:#fffdfb; border:2px solid ' + m.accent + '55; border-radius:18px; padding:26px 22px; cursor:pointer; text-align:center; box-shadow:0 2px 0 rgba(122,41,71,0.04);')}>
+                  <div style={css('font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:' + m.accent + '; margin-bottom:8px;')}>{m.album}</div>
+                  <div style={css("font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:27px; color:#3a2530; line-height:1.15;")}>{m.title}</div>
+                  <button onClick={(ev) => { ev.stopPropagation(); this.journalFromRank(id); }} style={css('margin-top:16px; font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:6px 14px; border-radius:16px; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63;')}>✎ Journal</button>
+                </div>
+              );
+            };
+            return (
+              <div style={css('max-width:760px; margin:0 auto; padding:26px 32px 70px;')}>
+                {back}
+                <div style={css('text-align:center; margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>{quick ? 'Quick sort · ' + meta.label : 'Ranking ' + meta.label}</div>
+                <div style={css('text-align:center; font-size:13px; color:#9a6a7c; margin-bottom:10px;')}>{quick ? 'Battle #' + (rs.cmps + 1) + ' · your list is ' + quickEng.strength(rs) : 'Battle #' + (rs.cmps + 1) + ' · ' + pct + '% sorted'}</div>
+                <div style={css('height:8px; border-radius:8px; background:#f0d7e1; overflow:hidden; margin-bottom:26px;')}><div style={css('height:100%; width:' + pct + '%; background:' + accent + ';')}></div></div>
+                <div style={css("text-align:center; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:22px; color:#6b2440; margin-bottom:20px;")}>Which do you like more?</div>
+                <div style={css('display:flex; gap:16px; align-items:stretch; flex-wrap:wrap; margin-bottom:22px;')}>
+                  {card(pair[0], 'a')}
+                  <div style={css('display:flex; align-items:center; justify-content:center; font-family:Quicksand,sans-serif; font-weight:700; color:#c98aa4; font-size:13px;')}>vs</div>
+                  {card(pair[1], 'b')}
+                </div>
+                <div style={css('display:flex; gap:10px; justify-content:center; flex-wrap:wrap;')}>
+                  <button onClick={() => this.rankAnswer('tie')} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:#fffdfb; color:#a23a63;')}>I like both</button>
+                  <button onClick={() => this.rankAnswer('tie')} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:#fffdfb; color:#a23a63;')}>No opinion</button>
+                  {quick
+                    ? (peekable ? <button onClick={this.rankPeek} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid ' + accent + '; background:' + accent + '14; color:' + accent + ';')}>See my ranking →</button> : null)
+                    : <button onClick={this.rankEndEarly} style={css('font-family:Quicksand,sans-serif; font-size:13px; font-weight:700; cursor:pointer; padding:9px 18px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>End early</button>}
+                </div>
+                <div style={css('text-align:center; margin-top:22px; font-size:12px; color:#b58ea0;')}>✓ Saved automatically — close anytime and pick up right here. Tip: use ← / → keys.</div>
+              </div>
+            );
+          }
+          // ----- result / edit view -----
+          const order = engRanking(rs);
+          return (
+            <div style={css('max-width:720px; margin:0 auto; padding:26px 32px 70px;')}>
+              {back}
+              <div style={css('margin-bottom:6px; font-size:12px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:#c98aa4;')}>Your ranking</div>
+              <h1 style={css("margin:0 0 14px; font-family:'Playfair Display',serif; font-style:italic; font-weight:700; font-size:36px; color:#6b2440;")}>{meta.label}, ranked</h1>
+              {quick && !rs.done
+                ? <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:12px; padding:12px 16px; margin-bottom:18px; font-size:13px; color:#9a6a7c;')}>Your ranking so far — it's <strong>{quickEng.strength(rs)}</strong> and keeps sharpening the more you sort. Fine-tune by hand below, or <span onClick={this.rankResume} style={css('color:#a23a63; font-weight:700; cursor:pointer;')}>keep sorting</span>. Saved automatically.</div>
+                : rs.endedEarly
+                  ? <div style={css('background:#faf1f5; border:1.5px solid #f0d7e1; border-radius:12px; padding:12px 16px; margin-bottom:18px; font-size:13px; color:#9a6a7c;')}>Ended early, so this is a rough draft — drag songs or use the arrows to fix it, or <span onClick={this.rankResume} style={css('color:#a23a63; font-weight:700; cursor:pointer;')}>resume sorting</span>. Saved automatically.</div>
+                  : <div style={css('font-size:13px; color:#9a6a7c; margin-bottom:18px;')}>Drag a song, or use the arrows, to fine-tune any placement. Saved automatically.</div>}
+              <div style={css('background:#fffdfb; border:1.5px solid #f0d7e1; border-radius:16px; overflow:hidden;')}>
+                {order.map((id, i) => {
+                  const m = songMeta(id) || { title: id, album: '', accent };
+                  return (
+                    <div key={id}
+                      draggable
+                      onDragStart={() => this.setState({ rankDrag: i })}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => { e.preventDefault(); this.rankMove(this.state.rankDrag, i); }}
+                      style={css('display:flex; align-items:center; gap:10px; padding:10px 14px; border-top:' + (i ? '1px solid #f4e2ea' : 'none') + '; background:' + (S.rankDrag === i ? '#fdeef4' : 'transparent') + ';')}>
+                      <span style={css('font-size:13px; font-weight:700; color:#c98aa4; width:34px; text-align:right;')}>{i + 1}</span>
+                      <span style={css('width:4px; height:28px; border-radius:4px; background:' + m.accent + '; flex:none;')}></span>
+                      <div style={css('flex:1; min-width:0;')}>
+                        <div style={css('font-weight:700; color:#3a2530; font-size:15px;')}>{m.title}</div>
+                        <div style={css('font-size:11px; color:#9a6a7c;')}>{m.album}</div>
+                      </div>
+                      <button onClick={() => this.rankMove(i, i - 1)} title="Move up" style={css('cursor:pointer; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63; border-radius:8px; width:28px; height:28px; font-size:13px; line-height:1;')}>↑</button>
+                      <button onClick={() => this.rankMove(i, i + 1)} title="Move down" style={css('cursor:pointer; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63; border-radius:8px; width:28px; height:28px; font-size:13px; line-height:1;')}>↓</button>
+                      <button onClick={() => this.journalFromRank(id)} title="Journal this song" style={css('cursor:pointer; border:1.5px solid #e6c2d2; background:#fff; color:#a23a63; border-radius:8px; width:28px; height:28px; font-size:13px; line-height:1;')}>✎</button>
+                      <span title="Drag to move" style={css('cursor:grab; color:#cbb3bf; font-size:16px; padding:0 2px;')}>⠿</span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div style={css('text-align:center; margin-top:20px; display:flex; gap:10px; justify-content:center; flex-wrap:wrap;')}>
+                {quick && <button onClick={this.rankResume} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:8px 16px; border-radius:20px; border:1.5px solid ' + accent + '; background:' + accent + '14; color:' + accent + ';')}>Keep sorting</button>}
+                <button onClick={this.rankRestart} style={css('font-family:Quicksand,sans-serif; font-size:12px; font-weight:700; cursor:pointer; padding:8px 16px; border-radius:20px; border:1.5px solid #e6c2d2; background:transparent; color:#b58ea0;')}>Start this ranking over</button>
+              </div>
+            </div>
+          );
+        })()}
 
         {this.state.authView === 'auth' && (
           <div onClick={this.closeAuth} style={css('position:fixed; inset:0; background:rgba(58,37,48,0.4); display:flex; align-items:center; justify-content:center; z-index:50; padding:20px;')}>
